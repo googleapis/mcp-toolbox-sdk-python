@@ -99,6 +99,21 @@ class TestToolboxClient:
         assert client._ToolboxClient__core_client is not None
         return client
 
+    @patch("toolbox_core.sync_client.ToolboxSyncClient.get_toolsets", create=True)
+    def test_get_toolsets(self, mock_core_get_toolsets):
+        mock_core_get_toolsets.return_value = ["analytics"]
+        with ToolboxClient(URL) as toolbox_client:
+            assert toolbox_client.get_toolsets() == ["analytics"]
+        mock_core_get_toolsets.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    @patch("toolbox_core.sync_client.ToolboxSyncClient.get_toolsets", create=True)
+    async def test_aget_toolsets(self, mock_core_get_toolsets):
+        mock_core_get_toolsets.return_value = ["analytics"]
+        async with ToolboxClient(URL) as toolbox_client:
+            assert await toolbox_client.aget_toolsets() == ["analytics"]
+        mock_core_get_toolsets.assert_called_once_with()
+
     @patch("toolbox_core.sync_client.ToolboxSyncClient.load_tool")
     def test_load_tool(self, mock_core_load_tool, toolbox_client):
         mock_core_tool_instance = create_mock_core_sync_tool(
