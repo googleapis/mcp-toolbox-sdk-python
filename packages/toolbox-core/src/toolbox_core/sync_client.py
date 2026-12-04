@@ -138,6 +138,13 @@ class ToolboxSyncClient:
         async_tool = run_coroutine_threadsafe(coro, self.__loop).result()
         return ToolboxSyncTool(async_tool, self.__loop, self.__thread)
 
+    def get_toolsets(self) -> list[str]:
+        """Return the names of the toolsets configured on the server."""
+        if not self.__loop or not self.__thread:
+            raise ValueError("Background loop or thread cannot be None.")
+        coro = self.__async_client.get_toolsets()
+        return run_coroutine_threadsafe(coro, self.__loop).result()
+
     def load_toolset(
         self,
         name: Optional[str] = None,
