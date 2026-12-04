@@ -289,6 +289,56 @@ class TestMcpHttpTransportBase:
         await transport._ensure_initialized()
         transport._initialize_session.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_failed_initialization_is_retried_on_next_call(self, mocker):
+        """A failed handshake is not cached: the next call initializes again."""
+        session = AsyncMock(spec=ClientSession)
+        transport = ConcreteTransport("http://fake-server.com", session=session)
+        mocker.patch.object(
+            transport,
+            "_initialize_session",
+            new_callable=AsyncMock,
+            side_effect=[RuntimeError("503 Service Unavailable"), None],
+        )
+
+        with pytest.raises(RuntimeError, match="503"):
+            await transport._ensure_initialized()
+
+        await transport._ensure_initialized()
+        assert transport._initialize_session.await_count == 2
+
+        # A handshake that succeeded is still reused.
+        await transport._ensure_initialized()
+        assert transport._initialize_session.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_cancelled_initialization_is_retried_on_next_call(self, mocker):
+        """A cancelled handshake is not cached either."""
+        session = AsyncMock(spec=ClientSession)
+        transport = ConcreteTransport("http://fake-server.com", session=session)
+        init_started = asyncio.Event()
+        calls = 0
+
+        async def init(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                init_started.set()
+                await asyncio.Event().wait()
+
+        mocker.patch.object(
+            transport, "_initialize_session", new_callable=AsyncMock, side_effect=init
+        )
+
+        waiter = asyncio.create_task(transport._ensure_initialized())
+        await init_started.wait()
+        transport._init_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        await transport._ensure_initialized()
+        assert calls == 2
+
     def test_convert_tool_schema_valid(self, transport):
         """Test converting a valid MCP tool schema."""
         raw_tool = {
