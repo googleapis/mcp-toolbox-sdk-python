@@ -102,10 +102,11 @@ class _McpHttpTransportBase(ITransport, ABC):
         """Ensures the session is initialized before making requests."""
         async with self._init_lock:
             task = self._init_task
-            if task is not None and task.done():
+            if task is not None and task.done() and not self._session.closed:
                 if task.cancelled() or task.exception() is not None:
                     # A failed handshake is not a session. Drop it so this
                     # request starts a new one and can reach the server again.
+                    # A closed session cannot be retried, so its error is kept.
                     self._init_task = None
             if self._init_task is None:
                 self._init_task = asyncio.create_task(

@@ -293,6 +293,7 @@ class TestMcpHttpTransportBase:
     async def test_failed_initialization_is_retried_on_next_call(self, mocker):
         """A failed handshake is not cached: the next call initializes again."""
         session = AsyncMock(spec=ClientSession)
+        session.closed = False
         transport = ConcreteTransport("http://fake-server.com", session=session)
         mocker.patch.object(
             transport,
@@ -315,6 +316,7 @@ class TestMcpHttpTransportBase:
     async def test_cancelled_initialization_is_retried_on_next_call(self, mocker):
         """A cancelled handshake is not cached either."""
         session = AsyncMock(spec=ClientSession)
+        session.closed = False
         transport = ConcreteTransport("http://fake-server.com", session=session)
         init_started = asyncio.Event()
         calls = 0
@@ -338,6 +340,25 @@ class TestMcpHttpTransportBase:
 
         await transport._ensure_initialized()
         assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_failed_initialization_is_kept_when_session_is_closed(self, mocker):
+        """A handshake that closed the session cannot be retried: its error stays."""
+        session = AsyncMock(spec=ClientSession)
+        session.closed = True
+        transport = ConcreteTransport("http://fake-server.com", session=session)
+        mocker.patch.object(
+            transport,
+            "_initialize_session",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("Server does not support the 'tools' capability."),
+        )
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="'tools' capability"):
+                await transport._ensure_initialized()
+
+        transport._initialize_session.assert_awaited_once()
 
     def test_convert_tool_schema_valid(self, transport):
         """Test converting a valid MCP tool schema."""
