@@ -12,16 +12,94 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import pytest_asyncio
-from aiohttp import ClientSession
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from aioresponses import aioresponses
 
+from toolbox_core.client import ToolboxClient
 from toolbox_core.mcp_transport.v20260728 import types
 from toolbox_core.mcp_transport.v20260728.mcp import McpHttpTransportV20260728
 from toolbox_core.protocol import ManifestSchema, Protocol
+from toolbox_core.sync_client import ToolboxSyncClient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize(
+    ("groups", "expected"),
+    [
+        (
+            [{"name": "analytics", "description": "Reporting"}, {"name": "support"}],
+            ["analytics", "support"],
+        ),
+        ([], []),
+    ],
+)
+async def test_get_toolsets(groups, expected, sync):
+    requests = []
+
+    async def groups_list(request):
+        payload = await request.json()
+        requests.append((request.headers, payload))
+        return web.json_response(
+            {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"resultType": "complete", "groups": groups},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/mcp/", groups_list)
+    headers = {"X-Toolbox-Test": "discovery"}
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        if sync:
+            with ToolboxSyncClient(url, client_headers=headers) as client:
+                assert await asyncio.to_thread(client.get_toolsets) == expected
+        else:
+            async with ToolboxClient(url, client_headers=headers) as client:
+                assert await client.get_toolsets() == expected
+
+    ((request_headers, payload),) = requests
+    assert request_headers["X-Toolbox-Test"] == "discovery"
+    assert request_headers["Mcp-Method"] == "groups/list"
+    assert payload["method"] == "groups/list"
+    meta = payload["params"]["_meta"]
+    assert meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+    assert (
+        "com.google.cloud/toolbox.v1"
+        in meta["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_toolsets_requires_protocol_support():
+    async def unsupported_protocol(request):
+        payload = await request.json()
+        return web.json_response(
+            {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "error": {
+                    "code": types.UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE,
+                    "message": "Unsupported protocol version",
+                    "data": {"supported": ["2025-11-25"]},
+                },
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/mcp/", unsupported_protocol)
+    async with TestServer(app) as server:
+        async with ToolboxClient(str(server.make_url("/"))) as client:
+            with pytest.raises(RuntimeError, match="Toolset discovery requires"):
+                await client.get_toolsets()
 
 
 def create_fake_tools_list_result():

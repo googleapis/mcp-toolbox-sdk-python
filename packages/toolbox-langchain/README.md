@@ -54,6 +54,11 @@ async with ToolboxClient("http://127.0.0.1:5000") as toolbox:
 
 ## Usage
 
+Use `toolbox.get_toolsets()` or `await toolbox.aget_toolsets()` to discover
+named toolsets, then pass a name to `load_toolset()` or `aload_toolset()`.
+Discovery uses the Toolbox groups extension on MCP protocol 2026-07-28
+and omits the unnamed default toolset.
+
 The toolbox-langchain package provids a dedicated integration to seamlessly load and use MCP Toolbox tools within the LangChain orchestration framework. For detailed guides and advanced configuration, please visit the following sections on our [Documentation Site](https://mcp-toolbox.dev/documentation/connect-to/toolbox-sdks/python-sdk/langchain/):
 
 - [Transport Protocols](https://mcp-toolbox.dev/documentation/connect-to/toolbox-sdks/python-sdk/langchain/#transport-protocols)
