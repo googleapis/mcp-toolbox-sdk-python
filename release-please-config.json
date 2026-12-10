@@ -27,12 +27,14 @@
   "packages": {
     "packages/toolbox-core": {
       "component": "toolbox-core",
+      "release-as": "1.4.1",
       "extra-files": [
         "src/toolbox_core/version.py"
       ]
     },
     "packages/toolbox-langchain": {
       "component": "toolbox-langchain",
+      "release-as": "1.4.1",
       "extra-files": [
         "pyproject.toml",
         "src/toolbox_langchain/version.py"
@@ -47,6 +49,7 @@
     },
     "packages/toolbox-adk": {
       "component": "toolbox-adk",
+      "release-as": "1.4.1",
       "extra-files": [
         "pyproject.toml",
         "src/toolbox_adk/version.py"
