@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-core-v1.4.1...toolbox-core-v1.4.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **core:** retry the MCP handshake after a failed attempt ([#847](https://github.com/googleapis/mcp-toolbox-sdk-python/issues/847)) ([6cf801d](https://github.com/googleapis/mcp-toolbox-sdk-python/commit/6cf801dc98c8f1e780a8fe2ca1472dae7e52e87a))
+
 ## [1.4.1](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-core-v1.4.0...toolbox-core-v1.4.1) (2026-12-10)
 
 
