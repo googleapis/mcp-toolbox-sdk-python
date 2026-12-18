@@ -194,6 +194,31 @@ class McpHttpTransportV20260728(_McpHttpTransportBase):
         """No-op for stateless transport since there is no session handshake."""
         pass
 
+    def _request_meta(self) -> types.MCPMeta:
+        return types.MCPMeta(
+            protocol_version=self._protocol_version,
+            client_info=types.Implementation(
+                name=self._client_name or "toolbox-core-python",
+                version=self._client_version or version.__version__,
+            ),
+            client_capabilities=types.ClientCapabilities(),
+        )
+
+    async def groups_list(
+        self, headers: Optional[Mapping[str, str]] = None
+    ) -> list[str]:
+        await self._ensure_initialized(headers=headers)
+        result = await self._send_request(
+            url=self.base_url,
+            request=types.ListGroupsRequest(
+                params=types.ListGroupsRequestParams(field_meta=self._request_meta())
+            ),
+            headers=headers,
+        )
+        if result is None:
+            raise RuntimeError("Failed to list toolsets: No response from server.")
+        return [group.name for group in result.groups]
+
     async def tools_list(
         self,
         toolset_name: Optional[str] = None,
@@ -203,14 +228,7 @@ class McpHttpTransportV20260728(_McpHttpTransportBase):
         url = self._build_toolset_url(toolset_name)
         await self._ensure_initialized(headers=headers)
 
-        meta = types.MCPMeta(
-            protocol_version=self._protocol_version,
-            client_info=types.Implementation(
-                name=self._client_name or "toolbox-core-python",
-                version=self._client_version or version.__version__,
-            ),
-            client_capabilities=types.ClientCapabilities(),
-        )
+        meta = self._request_meta()
 
         if self._telemetry_enabled:
             operation_start = time.time()

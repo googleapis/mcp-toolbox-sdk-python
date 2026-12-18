@@ -127,6 +127,14 @@ class ListToolsResult(MCPResult):
     tools: list[dict[str, Any]]
 
 
+class Group(_BaseMCPModel):
+    name: str
+
+
+class ListGroupsResult(MCPResult):
+    groups: list[Group]
+
+
 class TextContent(_BaseMCPModel):
     type: Literal["text"]
     text: str
@@ -163,6 +171,18 @@ class ListToolsRequest(MCPRequest[ListToolsResult]):
 
     def get_result_model(self) -> Type[ListToolsResult]:
         return ListToolsResult
+
+
+class ListGroupsRequestParams(_BaseMCPModel):
+    field_meta: MCPMeta = Field(..., serialization_alias="_meta")
+
+
+class ListGroupsRequest(MCPRequest[ListGroupsResult]):
+    method: Literal["groups/list"] = "groups/list"
+    params: ListGroupsRequestParams
+
+    def get_result_model(self) -> Type[ListGroupsResult]:
+        return ListGroupsResult
 
 
 class CallToolRequestParams(_BaseMCPModel):

@@ -45,6 +45,14 @@ class ITransport(ABC):
         """Lists available tools from the server."""
         pass
 
+    async def groups_list(
+        self, headers: Optional[Mapping[str, str]] = None
+    ) -> list[str]:
+        """Lists named Toolbox groups when supported by the transport."""
+        raise RuntimeError(
+            "Toolset discovery requires MCP protocol 2026-07-28 or later."
+        )
+
     @abstractmethod
     async def tool_invoke(
         self,
