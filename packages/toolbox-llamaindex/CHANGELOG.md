@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.2](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-llamaindex-v0.9.1...toolbox-llamaindex-v0.9.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **deps:** remove unused Pillow test dependency ([#855](https://github.com/googleapis/mcp-toolbox-sdk-python/issues/855)) ([d74acc4](https://github.com/googleapis/mcp-toolbox-sdk-python/commit/d74acc41f69169ac4ff490010d646d722ed3e87f))
+
 ## [0.9.1](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-llamaindex-v0.9.0...toolbox-llamaindex-v0.9.1) (2026-12-16)
 
 
