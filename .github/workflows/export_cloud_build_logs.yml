@@ -13,9 +13,7 @@
 # limitations under the License.
 name: Export Cloud Build Failure Logs
 
-permissions: 
-  contents: read
-  checks: read
+permissions: {}
 
 on:
   check_suite:
@@ -29,34 +27,49 @@ jobs:
   detect-build-failure:
     name: Detect Cloud Build Failures
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
     outputs:
       failure_detected: ${{ steps.detect_failures.outputs.failure_detected }}
       failed_checks: ${{ steps.detect_failures.outputs.failed_checks }}
       pr_number: ${{ steps.detect_pr_number.outputs.pr_number }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install GitHub CLI
-        run: sudo apt-get update && sudo apt-get install -y gh
-
       - name: Detect PR number using gh CLI
         id: detect_pr_number
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_EVENT_CHECK_SUITE_HEAD_SHA: ${{ github.event.check_suite.head_sha }}
+          HEAD_SHA: ${{ github.event.check_suite.head_sha }}
+          REPO: ${{ github.repository }}
         run: |
-          PR_NUMBER=$(gh pr list --search "${GITHUB_EVENT_CHECK_SUITE_HEAD_SHA}" --state open --json number --jq '.[0].number')
-          if [ -z "$PR_NUMBER" ]; then
-            echo "No associated PR found."
-            echo "failure_detected=false" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid head SHA format."
+            echo "pr_number=" >> "${GITHUB_OUTPUT}"
             exit 0
-          else
-            echo "PR Number is $PR_NUMBER"
-            echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
           fi
+
+          PR_NUMBER=$(gh pr list \
+            --repo "${REPO}" \
+            --state open \
+            --limit 200 \
+            --json number,headRefOid \
+            --jq '[.[] | select(.headRefOid == env.HEAD_SHA)] | .[0].number // empty')
+
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "No associated PR found."
+            echo "pr_number=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number resolved."
+            exit 1
+          fi
+
+          echo "PR Number is ${PR_NUMBER}"
+          echo "pr_number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
 
       - name: Detect all failed Cloud Build checks
         id: detect_failures
@@ -71,111 +84,205 @@ jobs:
               'langchain-python-sdk-pr-',
               'llamaindex-python-sdk-pr-',
             ];
+            const detailsUrlPattern = /^https:\/\/console\.cloud\.google\.com\/cloud-build\/builds(?:;region=[a-z0-9-]+)?\/[a-f0-9-]+(?:\?[A-Za-z0-9_=&%.-]*)?$/;
             const pr_number = process.env.PR_NUMBER;
-            if (!pr_number) {
+            if (!pr_number || !/^[0-9]+$/.test(pr_number)) {
               core.setOutput('failure_detected', 'false');
               return;
             }
             const { owner, repo } = context.repo;
             const sha = context.payload.check_suite.head_sha;
             const { data: checks } = await github.rest.checks.listForRef({ owner, repo, ref: sha, per_page: 100 });
-            const failed = checks.check_runs.filter(
-              c =>
-                prefixes.some(prefix => c.name.startsWith(prefix)) &&
-                c.status === 'completed' &&
-                c.conclusion === 'failure'
-            );
+            const failed = checks.check_runs.filter(c => {
+              if (
+                !prefixes.some(prefix => c.name.startsWith(prefix)) ||
+                c.status !== 'completed' ||
+                c.conclusion !== 'failure'
+              ) {
+                return false;
+              }
+              if (!c.details_url || !detailsUrlPattern.test(c.details_url)) {
+                core.warning(`Skipping check run "${c.name}" with unexpected details_url.`);
+                return false;
+              }
+              return true;
+            });
             if (failed.length === 0) {
               core.setOutput('failure_detected', 'false');
               return;
             }
             core.setOutput('failure_detected', 'true');
-            core.setOutput('failed_checks', JSON.stringify(failed.map(f => ({ name: f.name, id: f.id, html_url: f.html_url, details_url: f.details_url, external_id: f.external_id || '' }))));
+            core.setOutput(
+              'failed_checks',
+              JSON.stringify(failed.map(f => ({ name: f.name, details_url: f.details_url })))
+            );
             core.setOutput('pr_number', pr_number);
-  
+
   process-failed-builds:
     needs: detect-build-failure
     if: needs.detect-build-failure.outputs.failure_detected == 'true'
     runs-on: ubuntu-latest
-    env:
-      GCLOUD_SERVICE_KEY: ${{ secrets.GCLOUD_SERVICE_KEY }}
+    permissions: {}
     strategy:
       matrix:
         include: ${{ fromJson(needs.detect-build-failure.outputs.failed_checks) }}
     steps:
-      - name: Parse build ID and set project ID
+      - name: Parse and validate build ID
         id: parse_build_info
+        env:
+          DETAILS_URL: ${{ matrix.details_url }}
+          CHECK_NAME: ${{ matrix.name }}
         run: |
-          details_url="${{ matrix.details_url }}"
-          build_id=$(echo "$details_url" | sed -n 's#.*/builds/\([^?]*\).*#\1#p')
-          project_id=$(echo '${GCLOUD_SERVICE_KEY}' | jq -r '.project_id')
-          echo "Build ID: $build_id"
-          echo "build_id=$build_id" >> $GITHUB_OUTPUT
-          echo "project_id=$project_id" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ ! "${DETAILS_URL}" =~ ^https://console\.cloud\.google\.com/cloud-build/builds(;region=([a-z0-9-]+))?/([a-f0-9-]+)(\?[A-Za-z0-9_=&%.-]*)?$ ]]; then
+            echo "::error::Invalid Cloud Build details_url format."
+            exit 1
+          fi
+          build_region="${BASH_REMATCH[2]}"
+          build_id="${BASH_REMATCH[3]}"
+          safe_name=$(printf '%s' "${CHECK_NAME}" | tr -c 'A-Za-z0-9._()-' '-' | sed 's/^-*//;s/-*$//')
+          if [ -z "${safe_name}" ]; then
+            safe_name="build"
+          fi
+          echo "Build ID: ${build_id}"
+          echo "build_id=${build_id}" >> "${GITHUB_OUTPUT}"
+          echo "build_region=${build_region}" >> "${GITHUB_OUTPUT}"
+          echo "safe_name=${safe_name}" >> "${GITHUB_OUTPUT}"
+
       - name: Authenticate to Google Cloud
+        id: auth
+        # TODO: Migrate secrets.GCLOUD_SERVICE_KEY to keyless Workload Identity
+        # Federation (workload_identity_provider + service_account with
+        # job-level id-token: write) once a WIF pool is provisioned for
+        # googleapis/mcp-toolbox-sdk-python.
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
-          credentials_json: ${{ env.GCLOUD_SERVICE_KEY }}
-      - name: Fetch Cloud Build logs
+          credentials_json: ${{ secrets.GCLOUD_SERVICE_KEY }}
+
+      - name: Fetch and redact Cloud Build logs
         id: fetch_cloud_build_logs
-        run: |
-          LOG_FILE="cloudbuild_error_logs.txt"
-          GCLOUD_OUTPUT=$(gcloud builds log "${STEPS_PARSE_BUILD_INFO_OUTPUTS_BUILD_ID}" --project="${STEPS_PARSE_BUILD_INFO_OUTPUTS_PROJECT_ID}" 2>&1)
-          
-          if echo "$GCLOUD_OUTPUT" | grep -q "ERROR"; then
-            echo "Failed to fetch logs from gcloud builds log." > "${LOG_FILE}"
-            echo "--- gcloud command output ---" >> "${LOG_FILE}"
-            echo "$GCLOUD_OUTPUT" >> "${LOG_FILE}"
-            echo "-----------------------------" >> "${LOG_FILE}"
-            echo "Log URL: ${{ matrix.details_url }}" >> "${LOG_FILE}"
-          elif [ -z "$GCLOUD_OUTPUT" ]; then
-            echo "Warning: No logs found or gcloud command returned empty output." > "${LOG_FILE}"
-            echo "Log URL: ${{ matrix.details_url }}" >> "${LOG_FILE}"
-          else
-            echo "$GCLOUD_OUTPUT" > "${LOG_FILE}"
-          fi
-          echo "log_file_name=${LOG_FILE}" >> $GITHUB_OUTPUT
         env:
-          STEPS_PARSE_BUILD_INFO_OUTPUTS_BUILD_ID: ${{ steps.parse_build_info.outputs.build_id }}
-          STEPS_PARSE_BUILD_INFO_OUTPUTS_PROJECT_ID: ${{ steps.parse_build_info.outputs.project_id }}
+          BUILD_ID: ${{ steps.parse_build_info.outputs.build_id }}
+          BUILD_REGION: ${{ steps.parse_build_info.outputs.build_region }}
+          PROJECT_ID: ${{ steps.auth.outputs.project_id }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="cloudbuild_error_logs.txt"
+
+          if [[ ! "${BUILD_ID}" =~ ^[a-f0-9-]+$ ]]; then
+            echo "::error::Invalid build ID."
+            exit 1
+          fi
+
+          GCLOUD_ARGS=(builds log "${BUILD_ID}" "--project=${PROJECT_ID}")
+          if [ -n "${BUILD_REGION}" ]; then
+            GCLOUD_ARGS+=("--region=${BUILD_REGION}")
+          fi
+
+          set +e
+          GCLOUD_OUTPUT=$(gcloud "${GCLOUD_ARGS[@]}" 2>&1)
+          GCLOUD_STATUS=$?
+          set -e
+
+          if [ "${GCLOUD_STATUS}" -ne 0 ]; then
+            echo "Failed to fetch Cloud Build logs for build ${BUILD_ID}. Please check the Cloud Build check run details for internal diagnostics." > "${LOG_FILE}"
+          elif [ -z "${GCLOUD_OUTPUT}" ]; then
+            echo "Warning: No logs found for build ${BUILD_ID}." > "${LOG_FILE}"
+          else
+            printf '%s\n' "${GCLOUD_OUTPUT}" | python3 -c '
+          import os
+          import re
+          import sys
+
+          text = sys.stdin.read()
+          project_id = os.environ.get("PROJECT_ID", "").strip()
+
+          # Redact PEM private keys (multiline)
+          text = re.sub(
+              r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+              "[REDACTED_PRIVATE_KEY]",
+              text,
+          )
+
+          # Redact tokens, credentials, and internal GCP CI metadata
+          patterns = [
+              (r"\bya29\.[0-9A-Za-z._-]+\b", "[REDACTED_GCP_TOKEN]"),
+              (r"\bAIza[0-9A-Za-z_-]{35}\b", "[REDACTED_GCP_API_KEY]"),
+              (r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b", "[REDACTED_GH_TOKEN]"),
+              (r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
+              (r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED_JWT]"),
+              (r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s\x27\"]+", r"\1[REDACTED]"),
+              (r"(?i)(x-api-key\s*:\s*)[^\s\x27\"]+", r"\1[REDACTED]"),
+              (r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED_CREDENTIALS]@"),
+              (
+                  r"(?i)((?:[\x27\"]?(?:private_key|client_secret|api_key|apikey|access_token|refresh_token|id_token|auth_token|password|passwd|secret_key|secret|token)[\x27\"]?)\s*[:=]\s*[\x27\"]?)([^\s\"\x27,}\]]+)",
+                  r"\1[REDACTED]",
+              ),
+              (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*\.gserviceaccount\.com\b", "[REDACTED_SERVICE_ACCOUNT]"),
+              (r"gs://[^\s\x27\"]+", "gs://[REDACTED_BUCKET]"),
+              (r"projects/[A-Za-z0-9-]+/(secrets|serviceAccounts|locations|builds)/[^\s\x27\"]+", r"projects/[REDACTED_PROJECT]/\1/[REDACTED]"),
+              (r"([?&]project=)[^&\s\x27\"]+", r"\1[REDACTED_PROJECT]"),
+          ]
+          for pattern, repl in patterns:
+              text = re.sub(pattern, repl, text)
+
+          if project_id:
+              text = text.replace(project_id, "[REDACTED_PROJECT]")
+
+          sys.stdout.write(text)
+          ' > "${LOG_FILE}"
+          fi
+
+          echo "log_file_name=${LOG_FILE}" >> "${GITHUB_OUTPUT}"
+
       - name: Upload Logs as Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: logs-${{ matrix.name }}-${{ steps.parse_build_info.outputs.build_id }}
+          name: logs-${{ steps.parse_build_info.outputs.safe_name }}-${{ steps.parse_build_info.outputs.build_id }}
           path: ${{ steps.fetch_cloud_build_logs.outputs.log_file_name }}
-          retention-days: 15
+          retention-days: 7
 
   post-pr-comment:
     needs: [detect-build-failure, process-failed-builds]
     runs-on: ubuntu-latest
     permissions:
-      issues: write 
-      pull-requests: write 
-    if: always()
+      actions: read
+      issues: write
+      pull-requests: write
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.detect-build-failure.result == 'success' &&
+      needs.detect-build-failure.outputs.pr_number != '' &&
+      (needs.process-failed-builds.result == 'success' || needs.process-failed-builds.result == 'skipped')
     steps:
       - name: Compose and post PR comment with artifact links
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PR_NUMBER: ${{ needs.detect-build-failure.outputs.pr_number }}
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }} 
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const prNumber = process.env.PR_NUMBER;
-            if (!prNumber) {
-              core.info('No PR number was passed from the detection job. Skipping.');
+            if (!prNumber || !/^[0-9]+$/.test(prNumber)) {
+              core.info('No valid PR number was passed from the detection job. Skipping.');
               return;
             }
             const { owner, repo } = context.repo;
             const run_id = context.runId;
             const { data: artifacts } = await github.rest.actions.listWorkflowRunArtifacts({ owner, repo, run_id });
             const logArtifacts = artifacts.artifacts.filter(a => a.name.startsWith('logs-'));
-            const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number: prNumber });
-            
-            // The botLogin is 'github-actions' when using GITHUB_TOKEN
-            // You should filter comments by user.login for robustness
-            const botLogin = 'github-actions[bot]'; 
-            const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body && c.body.includes('**Download Error logs:**'));
-            
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: Number(prNumber),
+            });
+
+            // The botLogin is 'github-actions[bot]' when using GITHUB_TOKEN
+            // Filter comments by user.login for robustness
+            const botLogin = 'github-actions[bot]';
+            const existing = comments.find(c => c.user.login === botLogin && c.body && c.body.includes('**Download Error logs:**'));
+
             if (logArtifacts.length > 0) {
               let body = '🔗 **Download Error logs:**\n\n';
               for (const artifact of logArtifacts) {
@@ -185,7 +292,7 @@ jobs:
                 if (openParenIndex !== -1) {
                   displayName = artifact.name.substring(0, openParenIndex);
                 } else {
-                  displayName = artifact.name.replace(/^logs-/, ''); 
+                  displayName = artifact.name.replace(/^logs-/, '');
                 }
                 displayName = displayName.trim();
 
@@ -195,7 +302,7 @@ jobs:
                 await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
                 core.info(`Updated existing comment in PR #${prNumber}.`);
               } else {
-                await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+                await github.rest.issues.createComment({ owner, repo, issue_number: Number(prNumber), body });
                 core.info(`Posted new comment in PR #${prNumber}.`);
               }
             } else if (existing) {
