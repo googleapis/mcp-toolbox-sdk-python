@@ -1,0 +1,7 @@
+{
+  "name": "mcp-toolbox-sdk-python-conformance",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0"
+  }
+}
