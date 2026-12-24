@@ -184,6 +184,11 @@ class _McpTransportProxy(ITransport):
     async def tools_list(self, *args: Any, **kwargs: Any) -> Any:
         return await self._execute_with_fallback("tools_list", *args, **kwargs)
 
+    async def groups_list(
+        self, headers: Optional[Mapping[str, str]] = None
+    ) -> list[str]:
+        return await self._execute_with_fallback("groups_list", headers)
+
     async def tool_invoke(self, *args: Any, **kwargs: Any) -> Any:
         return await self._execute_with_fallback("tool_invoke", *args, **kwargs)
 
@@ -455,6 +460,18 @@ class ToolboxClient:
         )
 
         return tool
+
+    async def get_toolsets(self) -> list[str]:
+        """Return the names of the toolsets configured on the server.
+
+        The unnamed default toolset is omitted. Requires a server that supports
+        the Toolbox groups extension on MCP protocol 2026-07-28 or later.
+        """
+        headers = {
+            name: await resolve_value(value)
+            for name, value in self.__client_headers.items()
+        }
+        return await self.__transport.groups_list(headers=headers)
 
     async def load_toolset(
         self,

@@ -50,6 +50,14 @@ class ToolboxClient:
             telemetry_enabled=telemetry_enabled,
         )
 
+    def get_toolsets(self) -> list[str]:
+        """Return the names of the toolsets configured on the server."""
+        return self.__core_client.get_toolsets()
+
+    async def aget_toolsets(self) -> list[str]:
+        """Return the names of the toolsets configured on the server asynchronously."""
+        return await to_thread(self.get_toolsets)
+
     async def aload_tool(
         self,
         tool_name: str,
