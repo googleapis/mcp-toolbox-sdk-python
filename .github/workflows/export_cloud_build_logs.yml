@@ -11,6 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Makes Cloud Build presubmit logs visible on the PR. Cloud Build logs live in
+# a private GCP project, so contributors cannot open the "Details" link of a
+# failed check. When a Cloud Build check fails, this workflow downloads the
+# build log, uploads it as a workflow artifact and links it in a PR comment.
+#
+# Google Cloud credentials (configure one of these on the repository):
+#   * Workload Identity Federation (preferred, keyless):
+#       vars.GCP_WORKLOAD_IDENTITY_PROVIDER  full provider resource name
+#       vars.GCP_LOGS_SERVICE_ACCOUNT        service account e-mail
+#   * Service account key (fallback):
+#       secrets.GCLOUD_SERVICE_KEY           JSON key
+# The service account needs roles/cloudbuild.builds.viewer and
+# roles/logging.viewer on the project that runs the builds (the builds use
+# CLOUD_LOGGING_ONLY). Without credentials the PR comment still lists the
+# failed checks with their Cloud Build links.
+
 name: Export Cloud Build Failure Logs
 
 permissions: {}
@@ -22,6 +39,10 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
+
+env:
+  # Name prefixes of the Cloud Build presubmit checks of this repository.
+  CHECK_PREFIXES: 'core-python-sdk-pr-,adk-python-sdk-pr-,langchain-python-sdk-pr-,llamaindex-python-sdk-pr-'
 
 jobs:
   detect-build-failure:
@@ -76,14 +97,14 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PR_NUMBER: ${{ steps.detect_pr_number.outputs.pr_number }}
+          CHECK_PREFIXES: ${{ env.CHECK_PREFIXES }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prefixes = [
-              'core-python-sdk-pr-',
-              'langchain-python-sdk-pr-',
-              'llamaindex-python-sdk-pr-',
-            ];
+            const prefixes = (process.env.CHECK_PREFIXES || '')
+              .split(',')
+              .map(p => p.trim())
+              .filter(Boolean);
             const detailsUrlPattern = /^https:\/\/console\.cloud\.google\.com\/cloud-build\/builds(?:;region=[a-z0-9-]+)?\/[a-f0-9-]+(?:\?[A-Za-z0-9_=&%.-]*)?$/;
             const pr_number = process.env.PR_NUMBER;
             if (!pr_number || !/^[0-9]+$/.test(pr_number)) {
@@ -92,12 +113,17 @@ jobs:
             }
             const { owner, repo } = context.repo;
             const sha = context.payload.check_suite.head_sha;
-            const { data: checks } = await github.rest.checks.listForRef({ owner, repo, ref: sha, per_page: 100 });
-            const failed = checks.check_runs.filter(c => {
+            const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+              owner,
+              repo,
+              ref: sha,
+              per_page: 100,
+            });
+            const failed = checkRuns.filter(c => {
               if (
                 !prefixes.some(prefix => c.name.startsWith(prefix)) ||
                 c.status !== 'completed' ||
-                c.conclusion !== 'failure'
+                !['failure', 'timed_out'].includes(c.conclusion)
               ) {
                 return false;
               }
@@ -119,11 +145,15 @@ jobs:
             core.setOutput('pr_number', pr_number);
 
   process-failed-builds:
+    name: Fetch logs (${{ matrix.name }})
     needs: detect-build-failure
     if: needs.detect-build-failure.outputs.failure_detected == 'true'
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation
     strategy:
+      fail-fast: false
       matrix:
         include: ${{ fromJson(needs.detect-build-failure.outputs.failed_checks) }}
     steps:
@@ -132,6 +162,9 @@ jobs:
         env:
           DETAILS_URL: ${{ matrix.details_url }}
           CHECK_NAME: ${{ matrix.name }}
+          WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ vars.GCP_LOGS_SERVICE_ACCOUNT }}
+          HAS_SERVICE_KEY: ${{ secrets.GCLOUD_SERVICE_KEY != '' }}
         run: |
           set -euo pipefail
           if [[ ! "${DETAILS_URL}" =~ ^https://console\.cloud\.google\.com/cloud-build/builds(;region=([a-z0-9-]+))?/([a-f0-9-]+)(\?[A-Za-z0-9_=&%.-]*)?$ ]]; then
@@ -149,22 +182,37 @@ jobs:
           echo "build_region=${build_region}" >> "${GITHUB_OUTPUT}"
           echo "safe_name=${safe_name}" >> "${GITHUB_OUTPUT}"
 
-      - name: Authenticate to Google Cloud
-        id: auth
-        # TODO: Migrate secrets.GCLOUD_SERVICE_KEY to keyless Workload Identity
-        # Federation (workload_identity_provider + service_account with
-        # job-level id-token: write) once a WIF pool is provisioned for
-        # googleapis/mcp-toolbox-sdk-python.
+          if [ -n "${WIF_PROVIDER}" ] && [ -n "${WIF_SERVICE_ACCOUNT}" ]; then
+            echo "auth=wif" >> "${GITHUB_OUTPUT}"
+          elif [ "${HAS_SERVICE_KEY}" = "true" ]; then
+            echo "auth=key" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::No Google Cloud credentials configured; the PR comment will only link the failed checks."
+            echo "auth=none" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        id: auth_wif
+        if: steps.parse_build_info.outputs.auth == 'wif'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_LOGS_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (service account key)
+        id: auth_key
+        if: steps.parse_build_info.outputs.auth == 'key'
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.GCLOUD_SERVICE_KEY }}
 
       - name: Fetch and redact Cloud Build logs
         id: fetch_cloud_build_logs
+        if: steps.parse_build_info.outputs.auth != 'none'
         env:
           BUILD_ID: ${{ steps.parse_build_info.outputs.build_id }}
           BUILD_REGION: ${{ steps.parse_build_info.outputs.build_region }}
-          PROJECT_ID: ${{ steps.auth.outputs.project_id }}
+          PROJECT_ID: ${{ steps.auth_wif.outputs.project_id || steps.auth_key.outputs.project_id }}
         run: |
           set -euo pipefail
           LOG_FILE="cloudbuild_error_logs.txt"
@@ -236,6 +284,7 @@ jobs:
           echo "log_file_name=${LOG_FILE}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload Logs as Artifact
+        if: steps.parse_build_info.outputs.auth != 'none'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: logs-${{ steps.parse_build_info.outputs.safe_name }}-${{ steps.parse_build_info.outputs.build_id }}
@@ -260,6 +309,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           PR_NUMBER: ${{ needs.detect-build-failure.outputs.pr_number }}
+          FAILED_CHECKS: ${{ needs.detect-build-failure.outputs.failed_checks }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
@@ -268,23 +318,36 @@ jobs:
               core.info('No valid PR number was passed from the detection job. Skipping.');
               return;
             }
+            const marker = '<!-- cloud-build-failure-logs -->';
             const { owner, repo } = context.repo;
             const run_id = context.runId;
-            const { data: artifacts } = await github.rest.actions.listWorkflowRunArtifacts({ owner, repo, run_id });
-            const logArtifacts = artifacts.artifacts.filter(a => a.name.startsWith('logs-'));
+            const failedChecks = JSON.parse(process.env.FAILED_CHECKS || '[]');
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner,
+              repo,
+              run_id,
+              per_page: 100,
+            });
+            const logArtifacts = artifacts.filter(a => a.name.startsWith('logs-'));
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number: Number(prNumber),
+              per_page: 100,
             });
 
             // The botLogin is 'github-actions[bot]' when using GITHUB_TOKEN
             // Filter comments by user.login for robustness
             const botLogin = 'github-actions[bot]';
-            const existing = comments.find(c => c.user.login === botLogin && c.body && c.body.includes('**Download Error logs:**'));
+            const existing = comments.find(
+              c =>
+                c.user.login === botLogin &&
+                c.body &&
+                (c.body.includes(marker) || c.body.includes('**Download Error logs:**'))
+            );
 
             if (logArtifacts.length > 0) {
-              let body = '🔗 **Download Error logs:**\n\n';
+              let body = `${marker}\n🔗 **Download Error logs:**\n\n`;
               for (const artifact of logArtifacts) {
                 const url = `https://github.com/${owner}/${repo}/actions/runs/${run_id}/artifacts/${artifact.id}`;
                 const openParenIndex = artifact.name.indexOf('(');
@@ -298,6 +361,21 @@ jobs:
 
                 body += `- [${displayName}](${url})\n`;
               }
+              body += `\n<sub>Commit ${context.payload.check_suite.head_sha.substring(0, 7)} · [workflow run](https://github.com/${owner}/${repo}/actions/runs/${run_id})</sub>\n`;
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+                core.info(`Updated existing comment in PR #${prNumber}.`);
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number: Number(prNumber), body });
+                core.info(`Posted new comment in PR #${prNumber}.`);
+              }
+            } else if (failedChecks.length > 0) {
+              let body = `${marker}\n🔗 **Failed Cloud Build checks (log export unavailable):**\n\n`;
+              for (const check of failedChecks) {
+                const name = check.name.replace(/\s*\(.*$/, '').trim();
+                body += `- ${name} ([Cloud Build](${check.details_url}))\n`;
+              }
+              body += `\n<sub>Commit ${context.payload.check_suite.head_sha.substring(0, 7)} · [workflow run](https://github.com/${owner}/${repo}/actions/runs/${run_id})</sub>\n`;
               if (existing) {
                 await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
                 core.info(`Updated existing comment in PR #${prNumber}.`);
