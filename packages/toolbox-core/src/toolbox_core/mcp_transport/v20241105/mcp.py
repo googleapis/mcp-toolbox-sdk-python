@@ -205,7 +205,7 @@ class McpHttpTransportV20241105(_McpHttpTransportBase):
             if result.protocolVersion != self._protocol_version:
                 raise ProtocolNegotiationError(result.protocolVersion)
 
-            if not result.capabilities.tools:
+            if result.capabilities.tools is None:
                 if self._manage_session:
                     await self.close()
                 raise RuntimeError("Server does not support the 'tools' capability.")
