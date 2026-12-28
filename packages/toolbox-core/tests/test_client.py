@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import asyncio
 import inspect
 import warnings
 from typing import Mapping, Optional
@@ -20,6 +21,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from tests.constants import TOOLBOX_SERVER_URL_STABLE
 from toolbox_core.client import ToolboxClient, _McpTransportProxy
@@ -1084,6 +1086,57 @@ async def test_multistep_cascading_fallback():
         assert mock_create.call_count == 2
         assert mock_create.call_args_list[0][0][0] == Protocol.MCP_v20251125
         assert mock_create.call_args_list[1][0][0] == Protocol.MCP_v20241105
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_share_one_fallback():
+    """Concurrent first requests must all succeed when the server needs a fallback."""
+    rejected = 0
+    all_rejected = asyncio.Event()
+
+    async def handler(request):
+        nonlocal rejected
+        body = await request.json()
+        if request.headers.get("MCP-Protocol-Version") == Protocol.MCP_v20260728:
+            rejected += 1
+            if rejected == 3:
+                all_rejected.set()
+            await all_rejected.wait()
+            if request.path != "/mcp/":
+                # Keep this request in flight while the others switch protocol.
+                await asyncio.sleep(0.05)
+            return web.json_response({"error": "invalid protocol version"}, status=400)
+        if body["method"] == "notifications/initialized":
+            return web.Response(status=204)
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "toolbox", "version": "1.0.0"},
+            }
+        else:
+            result = {
+                "tools": [
+                    {"name": name, "description": name, "inputSchema": {}}
+                    for name in ("tool_a", "tool_b")
+                ]
+            }
+        return web.json_response({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    app = web.Application()
+    app.router.add_post("/mcp/", handler)
+    app.router.add_post("/mcp/{toolset}", handler)
+
+    async with TestServer(app) as server:
+        async with ToolboxClient(str(server.make_url("/"))) as client:
+            tool_a, tool_b, toolset = await asyncio.gather(
+                client.load_tool("tool_a"),
+                client.load_tool("tool_b"),
+                client.load_toolset("my-toolset"),
+            )
+
+    assert (tool_a.__name__, tool_b.__name__) == ("tool_a", "tool_b")
+    assert len(toolset) == 2
 
 
 class TestClientSecureParams:

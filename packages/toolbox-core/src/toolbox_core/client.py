@@ -15,6 +15,7 @@
 
 import logging
 import warnings
+from collections import Counter
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Mapping, Optional, Union
 
@@ -62,6 +63,7 @@ class _McpTransportProxy(ITransport):
         self._telemetry_enabled = telemetry_enabled
         self._supported_protocols = supported_protocols
         self._active_transport = self._create_transport(protocol)
+        self._in_flight: Counter[ITransport] = Counter()
 
     def _create_transport(self, protocol: Protocol) -> ITransport:
         self._current_protocol = protocol
@@ -134,11 +136,15 @@ class _McpTransportProxy(ITransport):
         self, method_name: str, *args: Any, **kwargs: Any
     ) -> Any:
         while True:
+            transport = self._active_transport
+            self._in_flight[transport] += 1
             try:
-                return await getattr(self._active_transport, method_name)(
-                    *args, **kwargs
-                )
+                return await getattr(transport, method_name)(*args, **kwargs)
             except ProtocolNegotiationError as e:
+                if self._active_transport is not transport:
+                    # A concurrent request already switched the protocol.
+                    continue
+
                 server_version = e.negotiated_version
                 all_versions = Protocol.get_supported_mcp_versions()
 
@@ -175,8 +181,15 @@ class _McpTransportProxy(ITransport):
                     f"Protocol fallback required. Switching from "
                     f"{self._protocol_version} to {fallback_protocol.value}"
                 )
-                await self._active_transport.close()
                 self._active_transport = self._create_transport(fallback_protocol)
+            finally:
+                self._in_flight[transport] -= 1
+                # The last request on a replaced transport closes it.
+                if (
+                    transport is not self._active_transport
+                    and not self._in_flight[transport]
+                ):
+                    await transport.close()
 
     async def tool_get(self, *args: Any, **kwargs: Any) -> Any:
         return await self._execute_with_fallback("tool_get", *args, **kwargs)
