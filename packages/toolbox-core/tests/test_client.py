@@ -27,6 +27,7 @@ from tests.constants import TOOLBOX_SERVER_URL_STABLE
 from toolbox_core.client import ToolboxClient, _McpTransportProxy
 from toolbox_core.exceptions import ProtocolNegotiationError
 from toolbox_core.itransport import ITransport
+from toolbox_core.mcp_transport import McpHttpTransportV20260728
 from toolbox_core.protocol import (
     ManifestSchema,
     ParameterSchema,
@@ -1092,23 +1093,27 @@ async def test_multistep_cascading_fallback():
 async def test_concurrent_requests_share_one_fallback():
     """Concurrent first requests must all succeed when the server needs a fallback."""
     rejected = 0
+    initialized = 0
     all_rejected = asyncio.Event()
+    fallback_started = asyncio.Event()
 
     async def handler(request):
-        nonlocal rejected
+        nonlocal rejected, initialized
         body = await request.json()
         if request.headers.get("MCP-Protocol-Version") == Protocol.MCP_v20260728:
             rejected += 1
             if rejected == 3:
                 all_rejected.set()
-            await all_rejected.wait()
+            await asyncio.wait_for(all_rejected.wait(), timeout=5)
             if request.path != "/mcp/":
                 # Keep this request in flight while the others switch protocol.
-                await asyncio.sleep(0.05)
+                await asyncio.wait_for(fallback_started.wait(), timeout=5)
             return web.json_response({"error": "invalid protocol version"}, status=400)
         if body["method"] == "notifications/initialized":
             return web.Response(status=204)
         if body["method"] == "initialize":
+            initialized += 1
+            fallback_started.set()
             result = {
                 "protocolVersion": body["params"]["protocolVersion"],
                 "capabilities": {"tools": {"listChanged": False}},
@@ -1127,16 +1132,67 @@ async def test_concurrent_requests_share_one_fallback():
     app.router.add_post("/mcp/", handler)
     app.router.add_post("/mcp/{toolset}", handler)
 
-    async with TestServer(app) as server:
-        async with ToolboxClient(str(server.make_url("/"))) as client:
-            tool_a, tool_b, toolset = await asyncio.gather(
-                client.load_tool("tool_a"),
-                client.load_tool("tool_b"),
-                client.load_toolset("my-toolset"),
-            )
+    with patch.object(
+        McpHttpTransportV20260728,
+        "close",
+        autospec=True,
+        side_effect=McpHttpTransportV20260728.close,
+    ) as close_replaced:
+        async with TestServer(app) as server:
+            async with ToolboxClient(
+                str(server.make_url("/")), protocol=Protocol.MCP_v20260728
+            ) as client:
+                tool_a, tool_b, toolset = await asyncio.gather(
+                    client.load_tool("tool_a"),
+                    client.load_tool("tool_b"),
+                    client.load_toolset("my-toolset"),
+                )
 
+    assert rejected == 3
+    assert initialized == 1
+    close_replaced.assert_awaited_once()
     assert (tool_a.__name__, tool_b.__name__) == ("tool_a", "tool_b")
     assert len(toolset) == 2
+
+
+@pytest.mark.asyncio
+async def test_close_during_fallback_closes_all_transports():
+    """close() closes a replaced transport that is in use, and stops its retry."""
+    release = asyncio.Event()
+    rejection = ProtocolNegotiationError(Protocol.MCP_v20251125.value)
+
+    async def reject_when_released(*args):
+        await release.wait()
+        raise rejection
+
+    replaced = AsyncMock()
+    replaced.tool_get.side_effect = rejection
+    replaced.tools_list.side_effect = reject_when_released
+    active = AsyncMock()
+    active.tool_get.return_value = "success"
+
+    with patch.object(
+        _McpTransportProxy, "_create_transport", side_effect=[replaced, active]
+    ):
+        proxy = _McpTransportProxy(
+            "http://mock", None, Protocol.MCP_v20260728, None, None, False
+        )
+        slow_request = asyncio.create_task(proxy.tools_list())
+        await asyncio.sleep(0)
+        assert await proxy.tool_get("mock") == "success"
+        assert list(proxy._in_flight) == [replaced]
+
+        await proxy.close()
+        replaced.close.assert_awaited_once()
+        active.close.assert_awaited_once()
+
+        release.set()
+        with pytest.raises(ProtocolNegotiationError):
+            await slow_request
+
+    active.tools_list.assert_not_called()
+    replaced.close.assert_awaited_once()
+    assert not proxy._in_flight
 
 
 class TestClientSecureParams:

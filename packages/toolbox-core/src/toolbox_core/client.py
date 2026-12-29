@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import asyncio
 import logging
 import warnings
 from collections import Counter
@@ -64,6 +65,7 @@ class _McpTransportProxy(ITransport):
         self._supported_protocols = supported_protocols
         self._active_transport = self._create_transport(protocol)
         self._in_flight: Counter[ITransport] = Counter()
+        self._closed = False
 
     def _create_transport(self, protocol: Protocol) -> ITransport:
         self._current_protocol = protocol
@@ -135,14 +137,17 @@ class _McpTransportProxy(ITransport):
     async def _execute_with_fallback(
         self, method_name: str, *args: Any, **kwargs: Any
     ) -> Any:
-        while True:
+        error: Optional[ProtocolNegotiationError] = None
+        # Once the proxy is closed, a rejected request is not retried.
+        while error is None or not self._closed:
             transport = self._active_transport
             self._in_flight[transport] += 1
             try:
                 return await getattr(transport, method_name)(*args, **kwargs)
             except ProtocolNegotiationError as e:
-                if self._active_transport is not transport:
-                    # A concurrent request already switched the protocol.
+                error = e
+                if self._closed or self._active_transport is not transport:
+                    # Closed, or a concurrent request already switched the protocol.
                     continue
 
                 server_version = e.negotiated_version
@@ -184,12 +189,12 @@ class _McpTransportProxy(ITransport):
                 self._active_transport = self._create_transport(fallback_protocol)
             finally:
                 self._in_flight[transport] -= 1
-                # The last request on a replaced transport closes it.
-                if (
-                    transport is not self._active_transport
-                    and not self._in_flight[transport]
-                ):
-                    await transport.close()
+                if not self._in_flight[transport]:
+                    del self._in_flight[transport]
+                    # The last request on a replaced transport closes it.
+                    if transport is not self._active_transport and not self._closed:
+                        await transport.close()
+        raise error
 
     async def tool_get(self, *args: Any, **kwargs: Any) -> Any:
         return await self._execute_with_fallback("tool_get", *args, **kwargs)
@@ -201,7 +206,9 @@ class _McpTransportProxy(ITransport):
         return await self._execute_with_fallback("tool_invoke", *args, **kwargs)
 
     async def close(self) -> None:
-        await self._active_transport.close()
+        self._closed = True
+        transports = {self._active_transport, *self._in_flight}
+        await asyncio.gather(*(transport.close() for transport in transports))
 
 
 class ToolboxClient:
