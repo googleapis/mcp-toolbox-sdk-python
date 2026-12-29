@@ -120,11 +120,31 @@ def identify_auth_requirements(
     return required_authn_params, required_authz_tokens, used_services
 
 
+class _AliasedParamsModel(BaseModel):
+    """
+    Base for the parameter model of a tool with a name such as `_id`. Pydantic
+    does not allow a field to start with an underscore, so the field is stored
+    under another name, and is still read and dumped under the parameter's own.
+    """
+
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("by_alias", True)
+        return super().model_dump(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        for field_name, field in type(self).model_fields.items():
+            if field.alias == name:
+                return getattr(self, field_name)
+        return super().__getattr__(name)  # type: ignore[misc]
+
+
 def params_to_pydantic_model(
     tool_name: str, params: Sequence[ParameterSchema]
 ) -> Type[BaseModel]:
     """Converts the given parameters to a Pydantic BaseModel class."""
     field_definitions = {}
+    taken = {p.name for p in params}
+    base: Optional[Type[BaseModel]] = None
     for field in params:
         # Determine the default value based on the 'required' flag and the 'default' field.
         # '...' (Ellipsis) signifies a required field in Pydantic.
@@ -133,17 +153,26 @@ def params_to_pydantic_model(
         if field.has_default:
             default_value = field.default
 
-        field_definitions[field.name] = cast(
+        field_name, alias = field.name, None
+        if field.name.startswith("_"):
+            base = _AliasedParamsModel
+            field_name, alias = f"param_{field.name.lstrip('_')}", field.name
+            while field_name in taken:
+                field_name += "_"
+            taken.add(field_name)
+
+        field_definitions[field_name] = cast(
             Any,
             (
                 field.to_param().annotation,
                 Field(
                     description=field.description,
                     default=default_value,
+                    alias=alias,
                 ),
             ),
         )
-    return create_model(tool_name, **field_definitions)
+    return create_model(tool_name, __base__=base, **field_definitions)
 
 
 async def resolve_value(
