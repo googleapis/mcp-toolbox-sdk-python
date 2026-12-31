@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-adk-v1.4.1...toolbox-adk-v1.4.2) (2026-12-31)
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependency google-adk to v2.5.0 [security] ([#865](https://github.com/googleapis/mcp-toolbox-sdk-python/issues/865)) ([36d4c71](https://github.com/googleapis/mcp-toolbox-sdk-python/commit/36d4c71429fc72a681cfbb5aebd4cc31beffea07))
+
 ## [1.4.1](https://github.com/googleapis/mcp-toolbox-sdk-python/compare/toolbox-adk-v1.4.0...toolbox-adk-v1.4.1) (2026-12-16)
 
 
