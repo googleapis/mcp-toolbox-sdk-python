@@ -18,9 +18,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
-from aiohttp import ClientSession
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from yarl import URL
 
+from toolbox_core.mcp_transport import (
+    McpHttpTransportV20241105,
+    McpHttpTransportV20250326,
+    McpHttpTransportV20250618,
+    McpHttpTransportV20251125,
+)
 from toolbox_core.mcp_transport.transport_base import _McpHttpTransportBase
 from toolbox_core.protocol import Protocol, TelemetryAttributes, ToolSchema
 
@@ -778,3 +785,45 @@ class TestBuildTelemetryPayload:
         assert payload["client.name"] == "toolbox-core-python"
         assert isinstance(payload["client.version"], str)
         assert payload["client.version"] != ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_class, protocol",
+    [
+        (McpHttpTransportV20241105, Protocol.MCP_v20241105),
+        (McpHttpTransportV20250326, Protocol.MCP_v20250326),
+        (McpHttpTransportV20250618, Protocol.MCP_v20250618),
+        (McpHttpTransportV20251125, Protocol.MCP_v20251125),
+    ],
+)
+async def test_empty_tools_capability_is_supported(transport_class, protocol):
+    """A server that supports tools without options declares them as `"tools": {}`."""
+
+    async def handler(request):
+        body = await request.json()
+        if body["method"] == "notifications/initialized":
+            return web.Response(status=204)
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": protocol.value,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "server", "version": "1.0.0"},
+            }
+        else:
+            result = {"tools": [{"name": "tool_a", "inputSchema": {}}]}
+        return web.json_response(
+            {"jsonrpc": "2.0", "id": body["id"], "result": result},
+            headers={"Mcp-Session-Id": "session"},
+        )
+
+    app = web.Application()
+    app.router.add_post("/mcp/", handler)
+    async with TestServer(app) as server:
+        transport = transport_class(str(server.make_url("/")), protocol=protocol)
+        try:
+            manifest = await transport.tools_list()
+        finally:
+            await transport.close()
+
+    assert list(manifest.tools) == ["tool_a"]
