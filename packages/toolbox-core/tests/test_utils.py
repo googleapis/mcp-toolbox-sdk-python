@@ -500,6 +500,22 @@ async def test_resolve_value_callable_returning_awaitable():
     assert await resolve_value(lambda_getter) == "lambda_result"
 
 
+def test_params_to_pydantic_model_with_leading_underscore_names():
+    """Names such as `_id` are kept in the schema, validation and dumps."""
+    params = [
+        ParameterSchema(name="_id", type="string", description="Document ID"),
+        ParameterSchema(name="param_id", type="integer", description="Another"),
+    ]
+    model = params_to_pydantic_model("find", params)
+
+    assert list(model.model_json_schema()["properties"]) == ["_id", "param_id"]
+    result = model.model_validate({"_id": "a", "param_id": 1})
+    assert result.model_dump() == {"_id": "a", "param_id": 1}
+    assert getattr(result, "_id") == "a"
+    with pytest.raises(ValidationError):
+        model.model_validate({"param_id": 1})
+
+
 def test_warn_if_http_and_headers_triggers():
     """Test that a warning is emitted for HTTP URLs with headers."""
     url = "http://example.com"

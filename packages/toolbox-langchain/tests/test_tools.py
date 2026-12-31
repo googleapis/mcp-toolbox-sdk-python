@@ -351,3 +351,20 @@ class TestToolboxTool:
 
         assert mock_core_tool.call_count == 1
         assert mock_core_tool.call_args == call(**kwargs_to_run)
+
+
+def test_leading_underscore_parameter_keeps_its_name():
+    core_tool = Mock(spec=ToolboxCoreSyncTool)
+    core_tool.__name__ = "find"
+    core_tool.__doc__ = "Find a document."
+    core_tool._name = "find"
+    core_tool._params = [
+        CoreParameterSchema(name="_id", type="string", description="Document ID")
+    ]
+    core_tool.return_value = "found"
+    tool = ToolboxTool(core_tool)
+
+    assert list(tool.args) == ["_id"]
+    assert tool.invoke({"_id": "a"}) == "found"
+    core_tool.assert_called_once()
+    assert core_tool.call_args.kwargs == {"_id": "a"}

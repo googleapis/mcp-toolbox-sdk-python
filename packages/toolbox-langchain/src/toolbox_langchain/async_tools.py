@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Callable, Union
+from typing import Any, Callable, Type, Union, cast
 
 from deprecated import deprecated
 from langchain_core.tools import BaseTool
+from pydantic import BaseModel
 from toolbox_core.protocol import TelemetryAttributes
 from toolbox_core.tool import ToolboxTool as ToolboxCoreTool
 from toolbox_core.utils import params_to_pydantic_model
@@ -49,6 +50,15 @@ class AsyncToolboxTool(BaseTool):
             args_schema=params_to_pydantic_model(core_tool._name, core_tool._params),
         )
         self.__core_tool = core_tool
+
+    @property
+    def tool_call_schema(self) -> Any:
+        # LangChain copies this schema field by field and drops aliases, which a
+        # parameter such as `_id` needs to be listed under its own name.
+        schema = cast(Type[BaseModel], self.args_schema)
+        if any(field.alias for field in schema.model_fields.values()):
+            return schema
+        return super().tool_call_schema
 
     def _run(self, **kwargs: Any) -> str:
         raise NotImplementedError("Synchronous methods not supported by async tools.")
