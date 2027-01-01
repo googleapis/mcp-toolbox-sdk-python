@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai.types import Type
-from toolbox_core.protocol import TelemetryAttributes
+from toolbox_core.protocol import ParameterSchema, TelemetryAttributes
 from toolbox_core.tool import ToolboxTool as CoreToolboxTool
 
 from toolbox_adk.client import USER_TOKEN_CONTEXT_VAR
@@ -60,8 +60,16 @@ class TestToolboxTool:
         # Should proceed to execute (auth not forced)
         mock_core.assert_awaited()
 
+    @pytest.mark.parametrize(
+        "args, kwargs",
+        [
+            (({"a": 1},), {}),
+            ((), {"bound_params": {"a": 1}}),
+            ((), {"bounded_params": {"a": 1}}),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_bind_params(self):
+    async def test_bind_params(self, args, kwargs):
         mock_core = MagicMock()
         mock_core.__name__ = "mock"
         mock_core.__doc__ = "mock"
@@ -73,12 +81,24 @@ class TestToolboxTool:
         mock_core.bind_params.return_value = new_core_mock
 
         tool = ToolboxTool(mock_core)
-        new_tool = tool.bind_params({"a": 1})
+        new_tool = tool.bind_params(*args, **kwargs)
 
         assert isinstance(new_tool, ToolboxTool)
         # Note: Mocked string return prevents full type verification.
         assert new_tool._core_tool == new_core_mock
         mock_core.bind_params.assert_called_with({"a": 1})
+
+    def test_bind_params_requires_one_mapping(self):
+        core_tool = MagicMock()
+        core_tool.__name__ = "mock_tool"
+        core_tool.__doc__ = "mock doc"
+        tool = ToolboxTool(core_tool)
+
+        with pytest.raises(TypeError):
+            tool.bind_params()
+        with pytest.raises(TypeError):
+            tool.bind_params(bound_params={}, bounded_params={"a": 1})
+        core_tool.bind_params.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dynamic_adk_token_getters(self):
@@ -664,6 +684,30 @@ class TestToolboxTool:
         assert "nested_str" in object_schema.properties
         assert object_schema.properties["nested_str"].type == Type.STRING
         assert object_schema.required == ["nested_str"]
+
+    @pytest.mark.parametrize(
+        "additional_properties", [{"type": "string"}, True, False, None]
+    )
+    def test_get_declaration_additional_properties(self, additional_properties):
+        core_tool = MagicMock()
+        core_tool.__name__ = "mock_tool"
+        core_tool.__doc__ = "mock doc"
+        core_tool._params = [
+            ParameterSchema(
+                name="labels",
+                type="object",
+                description="Labels",
+                additionalProperties=additional_properties,
+            )
+        ]
+
+        declaration = ToolboxTool(core_tool)._get_declaration()
+        labels = declaration.parameters.properties["labels"]
+        assert labels.type == Type.OBJECT
+        if isinstance(additional_properties, dict):
+            assert labels.additional_properties.type == Type.STRING
+        else:
+            assert labels.additional_properties is additional_properties
 
     def test_get_declaration_no_params(self):
         core_tool = MagicMock()

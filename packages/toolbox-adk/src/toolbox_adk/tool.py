@@ -114,7 +114,7 @@ class ToolboxTool(BaseTool):
         properties = {}
         required = []
         schema_items = None
-        schema_additional_properties = None
+        schema_additional_properties: Optional[Union[Schema, bool]] = None
 
         if schema_type == Type.ARRAY:
             if hasattr(param, "items") and param.items:
@@ -126,12 +126,18 @@ class ToolboxTool(BaseTool):
                     properties[k] = self._build_schema(v)
                     if getattr(v, "required", False):
                         required.append(k)
+            add_props = getattr(param, "additionalProperties", None)
+            if isinstance(add_props, bool):
+                schema_additional_properties = add_props
+            elif add_props is not None:
+                schema_additional_properties = self._build_schema(add_props)
         return Schema(
             type=schema_type,
             description=getattr(param, "description", "") or "",
             properties=properties or None,
             required=required or None,
             items=schema_items,
+            additional_properties=schema_additional_properties,
         )
 
     @override
@@ -404,9 +410,20 @@ class ToolboxTool(BaseTool):
         except TypeError:
             return False
 
-    def bind_params(self, bounded_params: Dict[str, Any]) -> "ToolboxTool":
-        """Allows runtime binding of parameters, delegating to core tool."""
-        new_core_tool = self._core_tool.bind_params(bounded_params)
+    def bind_params(
+        self,
+        bound_params: Optional[Dict[str, Any]] = None,
+        *,
+        bounded_params: Optional[Dict[str, Any]] = None,
+    ) -> "ToolboxTool":
+        """Bind parameters, accepting the legacy bounded_params keyword."""
+        if bounded_params is not None:
+            if bound_params is not None:
+                raise TypeError("Pass either bound_params or bounded_params, not both")
+            bound_params = bounded_params
+        if bound_params is None:
+            raise TypeError("bind_params() requires a parameter mapping")
+        new_core_tool = self._core_tool.bind_params(bound_params)
         # Return a new wrapper
         return ToolboxTool(
             core_tool=new_core_tool,
